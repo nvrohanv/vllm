@@ -3,16 +3,23 @@
 
 import math
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import pytest
 import torch
 
 from vllm.platforms import current_platform
+from vllm.sampling_params import SamplingParams
 from vllm.v1.watermarking import GumbelWatermarker
 from vllm.v1.watermarking.spec_decode import watermarked_rejection_sample
+from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.sample import batch_shard
+from vllm.v1.worker.gpu.sample.batch_shard import BatchSharder
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.sample.watermark import philox_gumbel_sample
+from vllm.v1.worker.gpu.spec_decode import draft_logits as draft_logits_module
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.fly import compute_fly_entropy
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
@@ -23,6 +30,7 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     rejection_sample,
 )
+from vllm.v1.worker.gpu.states import RequestState
 
 VOCAB_SIZE = 4096
 
@@ -1833,3 +1841,200 @@ def test_sharded_draft_logits_cache_writes(num_shards: int):
         is_real = owned < max_num_reqs - 1
         expected = cache[slots[owned].long()] * is_real.view(-1, 1, 1)
         assert torch.equal(local_cache, expected)
+
+
+def _sharded_draft_logits_per_rank(
+    num_shards: int, max_num_reqs: int, num_steps: int, vocab_size: int
+) -> list[DraftLogitsCache]:
+    caches = []
+    for rank in range(num_shards):
+        group = SimpleNamespace(rank_in_group=rank, world_size=num_shards)
+        with mock.patch.object(draft_logits_module, "get_tp_group", return_value=group):
+            caches.append(
+                DraftLogitsCache(
+                    max_num_reqs,
+                    num_steps,
+                    vocab_size,
+                    dtype=torch.float32,
+                    fill=0.0,
+                    device=DEVICE,
+                    sharded=True,
+                )
+            )
+    return caches
+
+
+@pytest.mark.parametrize("num_shards", [2, 4])
+@pytest.mark.parametrize("use_block_verification", [False, True])
+def test_sharded_draft_logits_skipped_request_keeps_target_law(
+    num_shards: int, use_block_verification: bool
+):
+    """A request the scheduler skips for a step keeps its drafts, while the
+    request that takes its batch position takes its sharded draft logits row.
+    Verifying the skipped request's drafts must still follow the target."""
+    torch.manual_seed(0)
+    device = DEVICE
+    k = 2
+    num_trials = 4096
+    max_num_reqs = 2 * num_trials
+    vocab_size = NARROW_VOCAB_SIZE
+    prefill_len = 8
+    target_logits_1d = torch.randn(vocab_size, device=device)
+    # The skipped requests draft against the target's ranking, so verification
+    # against their own draft logits rejects most drafts. The requests that
+    # take their rows draft the target itself, so verification against those
+    # rows would accept every draft.
+    draft_logits_1d = {"skipped": -target_logits_1d, "next": target_logits_1d}
+
+    req_states = RequestState(
+        max_num_reqs=max_num_reqs,
+        max_model_len=prefill_len + k + 1,
+        max_num_batched_tokens=max_num_reqs * (k + 1),
+        num_speculative_steps=k,
+        vocab_size=vocab_size,
+        device=device,
+    )
+    sampler = Sampler(
+        vllm_config=SimpleNamespace(reasoning_config=None),
+        max_num_reqs=max_num_reqs,
+        vocab_size=vocab_size,
+        device=device,
+        req_states=req_states,
+        num_speculative_tokens=k,
+    )
+    req_ids = [f"{group}-{i}" for group in draft_logits_1d for i in range(num_trials)]
+    for seed, req_id in enumerate(req_ids):
+        req_states.add_request(
+            req_id, prefill_len, [0] * prefill_len, prefill_len, max_tokens=k + 1
+        )
+        sampler.add_request(
+            req_states.req_id_to_index[req_id], SamplingParams(seed=seed)
+        )
+    req_states.apply_staged_writes()
+    sampler.apply_staged_writes()
+    slots = np.array([req_states.req_id_to_index[r] for r in req_ids])
+
+    # Step 0 drafts for the skipped requests at batch positions
+    # [0, num_trials). Step 1 skips them and drafts for the next requests at
+    # the same positions. Each rank caches only the rows it owns.
+    caches = _sharded_draft_logits_per_rank(num_shards, max_num_reqs, k, vocab_size)
+    drafts = []
+    for group_idx, logits_1d in enumerate(draft_logits_1d.values()):
+        idx_mapping_np = slots[group_idx * num_trials : (group_idx + 1) * num_trials]
+        idx_mapping = torch.from_numpy(idx_mapping_np).to(device)
+        logits = logits_1d.expand(num_trials, -1).contiguous()
+        rank_drafts = []
+        for cache in caches:
+            cache.assign(idx_mapping, idx_mapping_np)
+            rank_drafts.append(
+                torch.stack(
+                    [
+                        gumbel_sample(
+                            logits,
+                            idx_mapping,
+                            sampler.sampling_states.temperature.gpu,
+                            sampler.sampling_states.seeds.gpu,
+                            torch.full(
+                                (num_trials,), prefill_len + step, device=device
+                            ),
+                            apply_temperature=True,
+                            is_drafting=True,
+                            logits_cache=cache.values,
+                            logits_cache_col=torch.tensor(step, device=device),
+                            logits_cache_row_mapping=cache.row_mapping,
+                        )
+                        for step in range(k)
+                    ],
+                    dim=1,
+                )
+            )
+        assert all(torch.equal(d, rank_drafts[0]) for d in rank_drafts)
+        drafts.append(rank_drafts[0])
+
+    # Step 2 verifies the drafts of both groups.
+    num_reqs = 2 * num_trials
+    num_logits = num_reqs * (k + 1)
+    input_ids = torch.zeros(num_reqs, k + 1, dtype=torch.int32, device=device)
+    input_ids[:, 1:] = torch.cat(drafts)
+    cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32) * (k + 1)
+    cu_num_logits = torch.from_numpy(cu_num_logits_np).to(device)
+    seq_lens_np = np.full(num_reqs, prefill_len + k + 1, dtype=np.int32)
+    batch = InputBatch(
+        req_ids=req_ids,
+        num_reqs=num_reqs,
+        num_reqs_after_padding=num_reqs,
+        idx_mapping=torch.from_numpy(slots).to(device),
+        idx_mapping_np=slots,
+        expanded_idx_mapping=torch.from_numpy(np.repeat(slots, k + 1)).to(device),
+        expanded_local_pos=torch.arange(k + 1, dtype=torch.int32, device=device).repeat(
+            num_reqs
+        ),
+        num_scheduled_tokens=np.full(num_reqs, k + 1, dtype=np.int32),
+        num_tokens=num_logits,
+        num_tokens_after_padding=num_logits,
+        num_draft_tokens=num_reqs * k,
+        num_draft_tokens_per_req=np.full(num_reqs, k, dtype=np.int32),
+        query_start_loc=cu_num_logits,
+        query_start_loc_np=cu_num_logits_np,
+        seq_lens=torch.from_numpy(seq_lens_np).to(device),
+        seq_lens_cpu_upper_bound=torch.from_numpy(seq_lens_np.copy()),
+        dcp_local_seq_lens=None,
+        num_computed_tokens_np=np.full(num_reqs, prefill_len, dtype=np.int32),
+        prefill_len_np=np.full(num_reqs, prefill_len, dtype=np.int32),
+        num_computed_prefill_tokens_np=np.full(num_reqs, prefill_len, dtype=np.int32),
+        is_prefilling_np=np.zeros(num_reqs, dtype=np.bool_),
+        has_prefill=False,
+        decode_graph_eligible=True,
+        input_ids=input_ids.view(-1),
+        positions=(prefill_len + torch.arange(k + 1, device=device)).repeat(num_reqs),
+        is_padding=torch.zeros(num_logits, dtype=torch.bool, device=device),
+        logits_indices=torch.arange(num_logits, device=device),
+        cu_num_logits=cu_num_logits,
+        cu_num_logits_np=cu_num_logits_np,
+        has_structured_output_reqs=False,
+        prompt_lens=None,
+    )
+    target_logits = target_logits_1d.expand(num_logits, -1)
+    rejection_sampler = RejectionSampler(
+        sampler,
+        SimpleNamespace(
+            num_speculative_tokens=k,
+            enable_adaptive_verification=False,
+            rejection_sample_method="block" if use_block_verification else "standard",
+            fly_entropy_threshold=0.3,
+            fly_entropy_top_k=3,
+        ),
+        device,
+    )
+    batch_idx = {req_id: i for i, req_id in enumerate(req_ids)}
+    first_tokens = torch.full((num_reqs,), -1, dtype=torch.int64, device=device)
+    num_sampled = torch.zeros(num_reqs, dtype=torch.int32, device=device)
+    for rank, cache in enumerate(caches):
+        group = SimpleNamespace(rank_in_group=rank, world_size=num_shards)
+        with mock.patch.object(batch_shard, "get_tp_group", return_value=group):
+            sharder = BatchSharder(
+                max_num_reqs,
+                k + 1,
+                device,
+                adaptive_verification_enabled=False,
+                draft_logits=cache,
+            )
+        local_batch, _, _, _ = sharder.shard_sampler_inputs(batch, None)
+        output = rejection_sampler(
+            target_logits[local_batch.logits_indices], local_batch, cache
+        )
+        local_idx = [batch_idx[req_id] for req_id in local_batch.req_ids]
+        first_tokens[local_idx] = output.sampled_token_ids[:, 0]
+        num_sampled[local_idx] = output.num_sampled
+    assert (first_tokens >= 0).all()
+    # The next requests drafted the target, so verifying against their own
+    # rows accepts every draft.
+    assert (num_sampled[num_trials:] == k + 1).all()
+
+    target_probs = torch.softmax(target_logits_1d, dim=0)
+    _assert_distribution_match(
+        first_tokens[num_trials:], target_probs, device, label="next requests"
+    )
+    _assert_distribution_match(
+        first_tokens[:num_trials], target_probs, device, label="skipped requests"
+    )
