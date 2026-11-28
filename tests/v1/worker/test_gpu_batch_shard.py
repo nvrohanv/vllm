@@ -725,11 +725,21 @@ def _draft_batch(slots: list[int], num_logits_per_req: int) -> SimpleNamespace:
 @pytest.mark.parametrize("tp_size", [2, 4])
 def test_sharded_draft_logits_balance_and_stale_rows(tp_size: int):
     """Owners follow batch position, every rank caches at most
-    cdiv(num_reqs, tp_size) requests, and a request skipped while another
-    request took its row has stale drafts."""
+    cdiv(num_reqs, tp_size) requests, and a non-greedy request skipped while
+    another request took its row has stale drafts."""
     max_num_reqs = 64
     num_logits_per_req = 3
     owners = _make_sharded_draft_logits(tp_size, max_num_reqs)
+    temperature = torch.ones(max_num_reqs, device=DEVICE)
+
+    def stale_drafts(cache, slots: list[int]) -> np.ndarray:
+        batch = _draft_batch(slots, num_logits_per_req)
+        return _np(
+            cache.stale_drafts(
+                batch.expanded_idx_mapping, batch.expanded_local_pos, temperature
+            )
+        )
+
     # Skewed slots: under slot % tp_size, rank 0 would own every request.
     step0 = [s * tp_size for s in range(2 * tp_size)]
     batch0 = _draft_batch(step0, num_logits_per_req)
@@ -751,8 +761,7 @@ def test_sharded_draft_logits_balance_and_stale_rows(tp_size: int):
     # Every drafted request verifies against its own row.
     for rank, o in enumerate(owners):
         owned = [s for s in step0 if o.shard_mapping_np[s] == rank]
-        stale = _np(o.stale_drafts(_draft_batch(owned, num_logits_per_req)))
-        assert not stale.any()
+        assert not stale_drafts(o, owned).any()
 
     # Step 1 skips the request at position 1 and puts a new request there.
     skipped, new = step0[1], 63
@@ -765,11 +774,13 @@ def test_sharded_draft_logits_balance_and_stale_rows(tp_size: int):
     owner_of_skipped = 1 % tp_size
     o = owners[owner_of_skipped]
     assert o.shard_mapping_np[skipped] == owner_of_skipped
-    stale = _np(o.stale_drafts(_draft_batch([skipped, new], num_logits_per_req)))
-    stale = stale.reshape(2, num_logits_per_req)
+    stale = stale_drafts(o, [skipped, new]).reshape(2, num_logits_per_req)
     # Only draft rows (local position > 0) of the skipped request are stale.
     assert stale[0].tolist() == [False] + [True] * (num_logits_per_req - 1)
     assert not stale[1].any()
+    # Greedy verification does not read the draft logits.
+    temperature[skipped] = 0.0
+    assert not stale_drafts(o, [skipped, new]).any()
 
 
 @pytest.mark.parametrize("pcp_size", [1, 2])

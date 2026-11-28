@@ -283,10 +283,22 @@ class RejectionSampler:
             expanded_local_pos,
             seq_lens_upper_bound_np,
         )
+        # Reject the drafts whose sharded draft logits row went to another
+        # request. Only verification sees the copy: `apply_sampling_params`,
+        # watermarking and trace replay keep the real draft ids.
+        verify_draft_sampled = draft_sampled
+        if draft_logits is not None:
+            stale_drafts = draft_logits.stale_drafts(
+                expanded_idx_mapping,
+                expanded_local_pos,
+                self.sampler.sampling_states.temperature.gpu,
+            )
+            if stale_drafts is not None:
+                verify_draft_sampled = draft_sampled.masked_fill(stale_drafts, -1)
         sampled, num_sampled = rejection_sample(
             processed_logits,
             draft_logits,
-            draft_sampled,
+            verify_draft_sampled,
             cu_num_logits,
             pos,
             idx_mapping,

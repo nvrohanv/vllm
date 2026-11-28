@@ -2038,3 +2038,16 @@ def test_sharded_draft_logits_skipped_request_keeps_target_law(
     _assert_distribution_match(
         first_tokens[:num_trials], target_probs, device, label="skipped requests"
     )
+    # Exactly: the skipped requests' drafts are all rejected, and their first
+    # token is the target sampler's own draw at that position.
+    assert (num_sampled[:num_trials] == 1).all()
+    target_draws = gumbel_sample(
+        target_logits_1d.expand(num_trials, -1).contiguous(),
+        torch.from_numpy(slots[:num_trials]).to(device),
+        sampler.sampling_states.temperature.gpu,
+        sampler.sampling_states.seeds.gpu,
+        torch.full((num_trials,), prefill_len, device=device),
+        apply_temperature=False,
+        is_drafting=False,
+    )
+    assert torch.equal(first_tokens[:num_trials], target_draws)

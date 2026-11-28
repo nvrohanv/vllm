@@ -6,7 +6,6 @@ import torch
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
-from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.sample.batch_shard import (
     shard_owner,
     shard_owners,
@@ -58,6 +57,7 @@ def _stale_drafts_kernel(
     stale_ptr,
     expanded_idx_mapping_ptr,
     expanded_local_pos_ptr,
+    temperature_ptr,
     row_mapping_ptr,
     inverse_row_mapping_ptr,
     num_logits,
@@ -70,10 +70,16 @@ def _stale_drafts_kernel(
         expanded_idx_mapping_ptr + logit_block, mask=mask, other=-1
     )
     local_pos = tl.load(expanded_local_pos_ptr + logit_block, mask=mask, other=0)
+    temp = tl.load(
+        temperature_ptr + req_state_block, mask=req_state_block >= 0, other=0.0
+    )
     rows = draft_logits_row(req_state_block, row_mapping_ptr)
     holders = tl.load(inverse_row_mapping_ptr + rows, mask=mask & (rows >= 0), other=-1)
-    # Position 0 is the bonus token, which has no draft.
-    stale = (local_pos > 0) & ((rows < 0) | (holders != req_state_block))
+    # Position 0 is the bonus token, which has no draft. Greedy verification
+    # does not read draft logits.
+    stale = (
+        (local_pos > 0) & (temp != 0.0) & ((rows < 0) | (holders != req_state_block))
+    )
     tl.store(stale_ptr + logit_block, stale, mask=mask)
 
 
@@ -92,7 +98,8 @@ class DraftLogitsCache:
     Rows are reused every step. A request that the scheduler skips for a step
     keeps its drafts, but its row may since have been given to another
     request. `inverse_row_mapping` detects this, and `stale_drafts` marks those
-    drafts invalid, so verification rejects them and samples from the target.
+    drafts invalid, so non-greedy verification rejects them and samples from
+    the target.
     """
 
     def __init__(
@@ -172,9 +179,20 @@ class DraftLogitsCache:
             return shard_owners(num_reqs, get_tp_group().world_size), None
         return self.shard_mapping_np[idx_mapping_np], self.shard_mapping
 
-    def stale_drafts(self, input_batch: InputBatch) -> torch.Tensor | None:
-        """Mark the drafts whose draft logits were overwritten since drafting.
-        Only valid for requests this rank owns.
+    def stale_drafts(
+        self,
+        expanded_idx_mapping: torch.Tensor,
+        expanded_local_pos: torch.Tensor,
+        temperature: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Mark the drafts of non-greedy requests whose draft logits were
+        overwritten since drafting. Only valid for requests this rank owns.
+
+        Args:
+            expanded_idx_mapping: [num_logits] request state of each logit.
+            expanded_local_pos: [num_logits] position of each logit within
+                its request.
+            temperature: [max_num_reqs] sampling temperature of each request.
 
         Returns:
             [num_logits] True for each stale draft, or None for a replicated
@@ -183,7 +201,6 @@ class DraftLogitsCache:
         """
         if self.row_mapping is None:
             return None
-        expanded_idx_mapping = input_batch.expanded_idx_mapping
         num_logits = expanded_idx_mapping.shape[0]
         stale = expanded_idx_mapping.new_empty(num_logits, dtype=torch.bool)
         if num_logits == 0:
@@ -192,7 +209,8 @@ class DraftLogitsCache:
         _stale_drafts_kernel[(triton.cdiv(num_logits, block_size),)](
             stale,
             expanded_idx_mapping,
-            input_batch.expanded_local_pos,
+            expanded_local_pos,
+            temperature,
             self.row_mapping,
             self.inverse_row_mapping,
             num_logits,
